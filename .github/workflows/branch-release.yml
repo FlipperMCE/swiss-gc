@@ -1,0 +1,104 @@
+name: Branch release
+
+# Publishes the build of a feature branch as a GitHub release named after the
+# branch, and refreshes it on every successful push build. Lives only on the
+# default branch (workflow_run reads it from there), so the feature branches
+# and their upstream pull requests stay untouched.
+
+on:
+  workflow_run:
+    workflows: ["Swiss build"]
+    types: [completed]
+    branches: [feat/MMCEPatch-rebased]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch whose latest successful build to release
+        default: feat/MMCEPatch-rebased
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: branch-release-${{ github.event.workflow_run.head_branch || inputs.branch }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Update branch release
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+    - name: Find build
+      id: build
+      env:
+        BRANCH: ${{ github.event.workflow_run.head_branch || inputs.branch }}
+        RUN_ID: ${{ github.event.workflow_run.id }}
+        SHA: ${{ github.event.workflow_run.head_sha }}
+      run: |
+        if [ -z "$RUN_ID" ]; then
+          read -r RUN_ID SHA < <(gh run list --workflow "Swiss build" --branch "$BRANCH" \
+            --event push --status success --limit 1 \
+            --json databaseId,headSha --jq '.[0] | "\(.databaseId) \(.headSha)"')
+        fi
+        [ -n "$RUN_ID" ] || { echo "No successful build for $BRANCH"; exit 1; }
+        # A tag named like the branch would make the ref ambiguous: use '-' for '/'.
+        echo "tag=${BRANCH//\//-}" >> "$GITHUB_OUTPUT"
+        echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+        echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+        echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+    - name: Package build
+      id: pkg
+      env:
+        RUN_ID: ${{ steps.build.outputs.run_id }}
+      run: |
+        gh run download "$RUN_ID" -n swiss-gc -D swiss-gc
+        echo "dir=$(ls swiss-gc)" >> "$GITHUB_OUTPUT"
+        (cd swiss-gc && zip -qr ../swiss-gc.zip .)
+
+    - name: Move tag
+      env:
+        TAG: ${{ steps.build.outputs.tag }}
+        SHA: ${{ steps.build.outputs.sha }}
+      run: |
+        if gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent 2>/dev/null; then
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$SHA" -F force=true --silent
+        else
+          gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" --silent
+        fi
+
+    - name: Publish release
+      env:
+        TAG: ${{ steps.build.outputs.tag }}
+        BRANCH: ${{ steps.build.outputs.branch }}
+        SHA: ${{ steps.build.outputs.sha }}
+        RUN_ID: ${{ steps.build.outputs.run_id }}
+        DIR: ${{ steps.pkg.outputs.dir }}
+      run: |
+        SUBJECT=$(gh api "repos/$GH_REPO/commits/$SHA" --jq '.commit.message | split("\n")[0]')
+        cat > notes.md <<EOF
+        Automatic build of branch \`$BRANCH\` ($DIR).
+
+        Commit: $SHA — $SUBJECT
+        Built: $(date -u '+%Y-%m-%d %H:%M UTC') by [run $RUN_ID]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$RUN_ID)
+
+        This release is replaced on every push to the branch.
+        EOF
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          gh release edit "$TAG" --title "$BRANCH" --notes-file notes.md
+          gh release upload "$TAG" swiss-gc.zip --clobber
+        else
+          gh release create "$TAG" swiss-gc.zip --title "$BRANCH" --notes-file notes.md --verify-tag
+        fi
