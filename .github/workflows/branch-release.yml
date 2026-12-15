@@ -50,7 +50,7 @@ jobs:
         if [ -z "$RUN_ID" ]; then
           read -r RUN_ID SHA < <(gh run list --workflow "Swiss build" --branch "$BRANCH" \
             --event push --status success --limit 1 \
-            --json databaseId,headSha --jq '.[0] | "\(.databaseId) \(.headSha)"')
+            --json databaseId,headSha --jq '.[0] | select(.) | "\(.databaseId) \(.headSha)"')
         fi
         [ -n "$RUN_ID" ] || { echo "No successful build for $BRANCH"; exit 1; }
         # A tag named like the branch would make the ref ambiguous: use '-' for '/'.
